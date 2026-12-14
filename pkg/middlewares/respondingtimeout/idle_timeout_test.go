@@ -125,6 +125,74 @@ func TestIdleReadEndsABodyThatStops(t *testing.T) {
 	}
 }
 
+// postResponse sends body and returns the status of the answer, whether the server closes the connection after
+// it (net/http reads and removes "Connection: close" into resp.Close), and the body.
+func postResponse(t *testing.T, srv *httptest.Server, body io.Reader) (int, bool, string) {
+	t.Helper()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, body)
+	require.NoError(t, err)
+
+	resp, err := srv.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	got, _ := io.ReadAll(resp.Body)
+
+	return resp.StatusCode, resp.Close, string(got)
+}
+
+// swallow reads the body and returns without writing, even on a read error, as the Coraza middleware does.
+// Without the answer of the idle wrapper, net/http sends an empty 200 OK.
+func swallow(_ http.ResponseWriter, req *http.Request) {
+	_, _ = io.ReadAll(req.Body)
+}
+
+// A read of the body that waits longer than the idle timeout, under a handler that writes nothing, gets
+// 408 Request Timeout, as with client_body_timeout in NGINX. Over HTTP/1 the connection is closed.
+func TestIdleReadTimeoutAnswers408(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		t.Run(protocolName(http2), func(t *testing.T) {
+			srv := idleServer(t, http2, 0, swallow)
+
+			status, closed, body := postResponse(t, srv, trickle(10*testIdle, "0123456789abcdef", "z"))
+			assert.Equal(t, http.StatusRequestTimeout, status, "body %q", body)
+			assert.Equal(t, http.StatusText(http.StatusRequestTimeout)+"\n", body)
+
+			if !http2 {
+				assert.True(t, closed, "over HTTP/1 the connection is closed after the 408")
+			}
+		})
+	}
+}
+
+// A handler that answers the read error itself keeps its own status.
+func TestIdleReadTimeoutKeepsTheStatusOfTheHandler(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		t.Run(protocolName(http2), func(t *testing.T) {
+			srv := idleServer(t, http2, 0, echo)
+
+			status, _, body := postResponse(t, srv, trickle(10*testIdle, "a", "b"))
+			assert.Equal(t, http.StatusBadRequest, status, "body %q", body)
+			assert.True(t, strings.HasPrefix(body, "read: "), body)
+		})
+	}
+}
+
+// A body that is read to its end does not get 408, also when the handler writes nothing: only a read that timed
+// out counts.
+func TestIdleReadWithoutTimeoutKeepsAnEmptyResponse(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		t.Run(protocolName(http2), func(t *testing.T) {
+			srv := idleServer(t, http2, 0, swallow)
+
+			status, _, body := postResponse(t, srv, strings.NewReader("abc"))
+			assert.Equal(t, http.StatusOK, status)
+			assert.Empty(t, body)
+		})
+	}
+}
+
 // A response that is quiet between two writes is not cut: the deadline is armed only while a write waits.
 // Over HTTP/2 a deadline left armed would reset the stream while it is quiet.
 func TestIdleWriteKeepsAQuietStream(t *testing.T) {
