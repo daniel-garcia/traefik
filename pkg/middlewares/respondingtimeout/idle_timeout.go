@@ -21,9 +21,10 @@ import (
 //
 // When a read of the body waits longer than readIdle and the handler returns without writing a response, the
 // client gets 408 Request Timeout, as with client_body_timeout in NGINX. A handler may swallow the read error and
-// return (the Coraza middleware does), and net/http would then send an empty 200 OK. A response that the handler
-// has started is left as it is. A write that waits longer than writeIdle needs no such answer: the response has
-// started, and the connection or the stream is closed with the error.
+// return (the Coraza middleware does), and net/http would then send an empty 200 OK. When the handler answers the
+// timed-out read with an error of 500 or more (the proxy answers 504 Gateway Timeout), the client gets 408 in its
+// place. A response that the handler has started is left as it is. A write that waits longer than writeIdle needs
+// no such answer: the response has started, and the connection or the stream is closed with the error.
 //
 // Requests that switch protocols (WebSocket, ...) and CONNECT requests are left alone: the handler hijacks the
 // connection, and the hijacked connection has no deadline.
@@ -54,12 +55,12 @@ func (h *idleHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		req.Body = &idleBody{ReadCloser: req.Body, state: state, timeout: h.readIdle}
 	}
 
-	w := &idleWriter{ResponseWriter: rw, state: state, timeout: h.writeIdle}
+	w := &idleWriter{ResponseWriter: rw, state: state, timeout: h.writeIdle, req: req}
 
 	h.next.ServeHTTP(w, req)
 
 	if state.readTimedOut.Load() && !w.wrote.Load() {
-		w.requestTimeout(req)
+		requestTimeout(w, req)
 	}
 }
 
@@ -157,21 +158,44 @@ type idleWriter struct {
 
 	state   *idleState
 	timeout time.Duration
+	req     *http.Request
 
 	// wrote is set once the handler has written a final status, a body byte or a flush.
 	wrote atomic.Bool
+
+	// replaced is set when the error status of the handler was replaced by 408 Request Timeout; the body of that
+	// error is then dropped. Only the goroutine of the handler uses it.
+	replaced bool
 }
 
+// WriteHeader replaces the error status of the proxy by 408 Request Timeout when a read of the body timed out
+// before the response started. The proxy cannot forward a body that stopped, so it ends the request with an error
+// of its own: 504 Gateway Timeout for the read deadline, 502 Bad Gateway for another error that follows it
+// (pkg/proxy/httputil ComputeStatusCode). The cause is the client, and NGINX answers 408 when
+// client_body_timeout fires. Only a status of 500 or more is replaced: a handler that answers the read error
+// with a 4xx of its own keeps it.
 func (w *idleWriter) WriteHeader(code int) {
 	// An informational status (100 Continue, 103 Early Hints, ...) does not start the response.
-	if code >= http.StatusOK {
-		w.wrote.Store(true)
+	if code < http.StatusOK {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+
+	if !w.wrote.Swap(true) && code >= http.StatusInternalServerError && w.state.readTimedOut.Load() {
+		w.replaced = true
+		requestTimeout(w.ResponseWriter, w.req)
+
+		return
 	}
 
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *idleWriter) Write(p []byte) (int, error) {
+	if w.replaced {
+		return len(p), nil
+	}
+
 	w.wrote.Store(true)
 
 	w.arm()
@@ -212,13 +236,13 @@ func (w *idleWriter) disarm() {
 	}
 }
 
-// requestTimeout answers 408 Request Timeout, as NGINX does when client_body_timeout fires. The body was not read
-// to its end, so over HTTP/1 the connection is closed after the answer. Over HTTP/2 only the stream ends: a
+// requestTimeout answers 408 Request Timeout on rw, as NGINX does when client_body_timeout fires. The body was not
+// read to its end, so over HTTP/1 the connection is closed after the answer. Over HTTP/2 only the stream ends: a
 // Connection header there would close the whole connection, with its other streams.
-func (w *idleWriter) requestTimeout(req *http.Request) {
+func requestTimeout(rw http.ResponseWriter, req *http.Request) {
 	if req.ProtoMajor == 1 {
-		w.Header().Set("Connection", "close")
+		rw.Header().Set("Connection", "close")
 	}
 
-	http.Error(w, http.StatusText(http.StatusRequestTimeout), http.StatusRequestTimeout)
+	http.Error(rw, http.StatusText(http.StatusRequestTimeout), http.StatusRequestTimeout)
 }

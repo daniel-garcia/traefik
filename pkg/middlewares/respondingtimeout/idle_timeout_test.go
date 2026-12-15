@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	ptypes "github.com/traefik/paerser/types"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
+	"github.com/traefik/traefik/v3/pkg/proxy/httputil"
 )
 
 const testIdle = 200 * time.Millisecond
@@ -162,6 +163,51 @@ func TestIdleReadTimeoutAnswers408(t *testing.T) {
 			if !http2 {
 				assert.True(t, closed, "over HTTP/1 the connection is closed after the 408")
 			}
+		})
+	}
+}
+
+// proxyAnswer forwards the body as the proxy does, and answers a read error with the error handler of the proxy:
+// 504 Gateway Timeout for a timeout, 502 Bad Gateway otherwise, with the status text as body.
+func proxyAnswer(rw http.ResponseWriter, req *http.Request) {
+	if _, err := io.ReadAll(req.Body); err != nil {
+		httputil.ErrorHandler(rw, req, err)
+		return
+	}
+
+	_, _ = rw.Write([]byte("ok"))
+}
+
+// When the proxy answers a read of the body that timed out with an error of its own, the client gets 408 Request
+// Timeout in its place, as from NGINX; over HTTP/1 the connection is closed.
+func TestIdleReadTimeoutReplacesTheErrorOfTheProxy(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		t.Run(protocolName(http2), func(t *testing.T) {
+			srv := idleServer(t, http2, 0, proxyAnswer)
+
+			status, closed, body := postResponse(t, srv, trickle(10*testIdle, "a", "b"))
+			assert.Equal(t, http.StatusRequestTimeout, status, "body %q", body)
+			assert.Equal(t, http.StatusText(http.StatusRequestTimeout)+"\n", body, "the body of the replaced error is dropped")
+
+			if !http2 {
+				assert.True(t, closed, "over HTTP/1 the connection is closed after the 408")
+			}
+		})
+	}
+}
+
+// A server error without a read timeout is kept: only an error that follows a timed-out read is replaced.
+func TestIdleKeepsAServerErrorWithoutReadTimeout(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		t.Run(protocolName(http2), func(t *testing.T) {
+			srv := idleServer(t, http2, 0, func(rw http.ResponseWriter, req *http.Request) {
+				_, _ = io.ReadAll(req.Body)
+				httputil.ErrorHandler(rw, req, io.EOF)
+			})
+
+			status, _, body := postResponse(t, srv, strings.NewReader("abc"))
+			assert.Equal(t, http.StatusBadGateway, status, "body %q", body)
+			assert.Equal(t, http.StatusText(http.StatusBadGateway), body)
 		})
 	}
 }
